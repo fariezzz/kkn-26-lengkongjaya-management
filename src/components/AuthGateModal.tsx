@@ -1,15 +1,22 @@
 import { useState } from 'react'
 import { KeyRound, Lock, Mail, UserPlus, X } from 'lucide-react'
-import { isSupabaseConfigured, supabase } from '../lib/supabase'
+import {
+  clearStoredSupabaseSession,
+  formatSupabaseAuthError,
+  isSupabaseConfigured,
+  supabase,
+} from '../lib/supabase'
 
 interface AuthGateModalProps {
   isStandalone?: boolean
+  initialNotice?: string | null
   onClose?: () => void
   onUseLocalMode?: () => void
 }
 
 export function AuthGateModal({
   isStandalone = false,
+  initialNotice = null,
   onClose,
   onUseLocalMode,
 }: AuthGateModalProps) {
@@ -17,7 +24,7 @@ export function AuthGateModal({
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
-  const [message, setMessage] = useState<string | null>(null)
+  const [message, setMessage] = useState<string | null>(initialNotice)
   const [error, setError] = useState<string | null>(null)
 
   async function handleAuthSubmit(e: React.FormEvent) {
@@ -28,12 +35,14 @@ export function AuthGateModal({
     setMessage(null)
 
     try {
+      clearStoredSupabaseSession()
       if (authTab === 'login') {
         const { error: signInErr } = await supabase.auth.signInWithPassword({
           email: email.trim(),
           password,
         })
         if (signInErr) throw signInErr
+        await supabase.auth.startAutoRefresh()
         onClose?.()
       } else {
         const { error: signUpErr } = await supabase.auth.signUp({
@@ -45,7 +54,7 @@ export function AuthGateModal({
         setAuthTab('login')
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Autentikasi gagal')
+      setError(formatSupabaseAuthError(err))
     } finally {
       setLoading(false)
     }

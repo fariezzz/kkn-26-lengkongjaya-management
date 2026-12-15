@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { saveAs } from 'file-saver'
-import { isSupabaseConfigured, supabase } from './lib/supabase'
+import { clearStoredSupabaseSession, isSupabaseConfigured, supabase } from './lib/supabase'
 import {
   DEFAULT_PENGATURAN_KKN,
   type AksiTinjauan,
@@ -63,6 +63,7 @@ type ActiveTab = 'masuk' | 'keluar' | 'tinjauan'
 export function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured)
+  const [authNotice, setAuthNotice] = useState<string | null>(null)
   const [forceLocalMode, setForceLocalMode] = useState(!isSupabaseConfigured)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
@@ -74,6 +75,7 @@ export function App() {
   const [suratKeluar, setSuratKeluar] = useState<SuratKeluar[]>([])
   const [catatanTinjauan, setCatatanTinjauan] = useState<CatatanTinjauan[]>([])
   const [loading, setLoading] = useState(true)
+  const [syncing, setSyncing] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
 
   const [activeSecretary, setActiveSecretary] = useState<string>(() =>
@@ -124,22 +126,58 @@ export function App() {
       setAuthChecked(true)
       return
     }
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session)
-      setAuthChecked(true)
-    })
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const client = supabase
+    let active = true
+
+    async function initAuth() {
+      try {
+        const { data, error } = await client.auth.getSession()
+        if (!active) return
+        if (error) {
+          await client.auth.stopAutoRefresh()
+          clearStoredSupabaseSession()
+          await client.auth.signOut({ scope: 'local' }).catch(() => {})
+          setSession(null)
+          setAuthNotice('Sesi login sebelumnya sudah berakhir. Silakan masuk kembali.')
+        } else {
+          setSession(data.session)
+        }
+      } catch {
+        if (!active) return
+        await client.auth.stopAutoRefresh()
+        clearStoredSupabaseSession()
+        await client.auth.signOut({ scope: 'local' }).catch(() => {})
+        setSession(null)
+        setAuthNotice('Koneksi ke sesi login sebelumnya terputus. Silakan masuk kembali.')
+      } finally {
+        if (active) setAuthChecked(true)
+      }
+    }
+
+    initAuth()
+
+    const { data: listener } = client.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return
+      if (event === 'SIGNED_OUT' || (event === 'TOKEN_REFRESHED' && !nextSession)) {
+        client.auth.stopAutoRefresh()
+        clearStoredSupabaseSession()
+        setSession(null)
+        return
+      }
       setSession(nextSession)
       if (nextSession) {
+        client.auth.startAutoRefresh()
+        setAuthNotice(null)
         setForceLocalMode(false)
       }
     })
     return () => {
+      active = false
       listener.subscription.unsubscribe()
     }
   }, [])
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<boolean> => {
     setLoading(true)
     setSyncError(null)
     try {
@@ -148,12 +186,33 @@ export function App() {
       setSuratMasuk(data.suratMasuk)
       setSuratKeluar(data.suratKeluar)
       setCatatanTinjauan(data.catatanTinjauan)
+      return true
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Gagal memuat data buku agenda')
+      const msg = err instanceof Error ? err.message : 'Gagal memuat data buku agenda'
+      if (storageMode === 'supabase' && /jwt|refresh token|unauthorized|401/i.test(msg)) {
+        await supabase?.auth.stopAutoRefresh()
+        clearStoredSupabaseSession()
+        await supabase?.auth.signOut({ scope: 'local' }).catch(() => {})
+        setSession(null)
+        setAuthNotice('Sesi login telah berakhir. Silakan masuk kembali.')
+        return false
+      }
+      setSyncError(msg)
+      return false
     } finally {
       setLoading(false)
     }
   }, [storageMode])
+
+  async function handleManualCloudSync() {
+    if (syncing) return
+    setSyncing(true)
+    const ok = await loadData()
+    setSyncing(false)
+    if (ok) {
+      showToast('Data tersinkron dengan cloud')
+    }
+  }
 
   useEffect(() => {
     if (!authChecked) return
@@ -345,7 +404,13 @@ export function App() {
   }
 
   if (isSupabaseConfigured && !session && !forceLocalMode) {
-    return <AuthGateModal isStandalone onUseLocalMode={() => setForceLocalMode(true)} />
+    return (
+      <AuthGateModal
+        isStandalone
+        initialNotice={authNotice}
+        onUseLocalMode={() => setForceLocalMode(true)}
+      />
+    )
   }
 
   const pageTitle =
@@ -467,25 +532,36 @@ export function App() {
 
           <button
             type="button"
+            disabled={syncing}
             onClick={() => {
-              setShowCloudGuideModal(true)
               setMobileMenuOpen(false)
+              if (storageMode === 'supabase') {
+                handleManualCloudSync()
+              } else {
+                setShowCloudGuideModal(true)
+              }
             }}
-            className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-[#18181B] transition-colors duration-150 hover:bg-[#F1EFEA]"
+            className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-[#18181B] transition-colors duration-150 hover:bg-[#F1EFEA] disabled:opacity-60"
           >
             {storageMode === 'supabase' ? (
               <Cloud strokeWidth={1.5} className="h-4 w-4 shrink-0 text-[#1B4332]" />
             ) : (
               <CloudOff strokeWidth={1.5} className="h-4 w-4 shrink-0 text-[#4B4B50]" />
             )}
-            {storageMode === 'supabase' ? 'Sinkronisasi cloud' : 'Mode lokal'}
+            {storageMode === 'supabase'
+              ? syncing
+                ? 'Menyinkronkan'
+                : 'Sinkronisasi cloud'
+              : 'Mode lokal'}
           </button>
 
           {storageMode === 'supabase' && supabase && (
             <button
               type="button"
               onClick={async () => {
-                await supabase?.auth.signOut()
+                await supabase?.auth.stopAutoRefresh()
+                await supabase?.auth.signOut({ scope: 'local' }).catch(() => {})
+                clearStoredSupabaseSession()
                 setSession(null)
               }}
               className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[14px] text-[#4B4B50] transition-colors duration-150 hover:bg-[#F1EFEA] hover:text-[#18181B]"
